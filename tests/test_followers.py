@@ -107,9 +107,9 @@ async def test_library_prefers_the_most_specific_entry() -> None:
     assert followers.battery_from_library(LIBRARY["devices"], other) == ("CR2032", 1)
     assert (
         followers.battery_from_library(
-            LIBRARY["devices"],
+            LIBRARY["devices"] + [{"battery_type": "AA"}],
             SimpleNamespace(
-                manufacturer=None, model="x", model_id=None, hw_version=None
+                manufacturer=None, model=None, model_id=None, hw_version=None
             ),
         )
         is None
@@ -123,9 +123,18 @@ async def test_the_note_moves_with_the_swap_and_back(
 ) -> None:
     ent_reg = er.async_get(hass)
     old_id, new_id = setup["old_dev"].id, setup["new_dev"].id
-    # A note of the new device that came in through discovery is replaced.
-    hass.config_entries.async_add_subentry(
-        notes["entry"], followers.ConfigSubentry(**_note(new_id, "IKEA", "AAA"))
+    # A note of the new device that came in through discovery is replaced,
+    # including any entities it already created.
+    own_sub = followers.ConfigSubentry(**_note(new_id, "IKEA", "AAA"))
+    hass.config_entries.async_add_subentry(notes["entry"], own_sub)
+    ent_reg.async_get_or_create(
+        "sensor",
+        "battery_notes",
+        f"bn_{new_id}_battery_plus",
+        config_entry=notes["entry"],
+        config_subentry_id=own_sub.subentry_id,
+        device_id=new_id,
+        suggested_object_id="ikea_battery_plus",
     )
     manager = SwapManager(hass)
     plan = await async_plan(hass, old_id, new_id, setup["pairs"])
@@ -157,6 +166,7 @@ async def test_the_note_moves_with_the_swap_and_back(
     assert sub.unique_id == f"bn_{old_id}"
     plus = ent_reg.async_get(notes["ids"]["_battery_plus"])
     assert (plus.unique_id, plus.device_id) == (f"bn_{old_id}_battery_plus", old_id)
+    assert plus.disabled_by is None
     assert sorted(s.title for s in entry.subentries.values()) == ["Aqara", "IKEA"]
 
 

@@ -11,10 +11,11 @@ which is what undo relies on.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
-import re
 import uuid
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -46,8 +47,6 @@ CONFIG_FILES = {
     "script": SCRIPT_CONFIG_PATH,
     "scene": SCENE_CONFIG_PATH,
 }
-# YAML tags such as !secret or !include: loading and dumping would inline their values.
-_YAML_TAG = re.compile(r"(?:^|[\s:\[,-])!\w")
 
 _LOGGER = logging.getLogger(__name__)
 # The recorder logs that it cannot move the new entity's history onto the taken-over
@@ -164,12 +163,15 @@ def _plan_file(
         scan.is_referenced(old, [text]) for old in renames
     ):
         return plan
-    if _YAML_TAG.search(text):
+    if scan.YAML_TAG_RE.search(text):
         # A code the panel translates: the file uses !secret, !include and the like.
         plan.blocked = "yaml_tags"
         return plan
 
-    data = parse_yaml(text)
+    try:
+        data = parse_yaml(text)
+    except HomeAssistantError as err:
+        raise SwapError(f"Cannot read {os.path.basename(path)}: {err}") from err
     items = data.items() if isinstance(data, dict) else enumerate(data or [])
     new_data: dict | list = {} if isinstance(data, dict) else []
     for key, item in items:
@@ -212,7 +214,8 @@ async def async_plan(
     if old_device_id == new_device_id:
         raise SwapError("Old and new device are the same")
     from_deleted = dev_reg.async_get(old_device_id) is None
-    if from_deleted and deleted.removed_device(hass, old_device_id) is None:
+    removed = deleted.removed_device(hass, old_device_id) if from_deleted else None
+    if from_deleted and removed is None:
         raise SwapError("Device not found")
     if not dev_reg.async_get(new_device_id):
         raise SwapError("Device not found")
@@ -225,7 +228,6 @@ async def async_plan(
 
     id_map = {old_device_id: new_device_id}
     entity_domains: dict[str, str] = {}
-    removed = deleted.removed_device(hass, old_device_id) if from_deleted else None
     for old, new in pairs:
         new_entry = ent_reg.async_get(new)
         if from_deleted:
@@ -327,8 +329,15 @@ async def async_suggest_ids(
         state = hass.states.get(entity_id)
         name = state.attributes.get("friendly_name") if state else None
         suggestion = scan.suggested_entity_id(entity_id, name)
-        if suggestion and not ent_reg.async_get(suggestion):
+        if (
+            suggestion
+            and suggestion not in entity_ids
+            and not ent_reg.async_get(suggestion)
+            and hass.states.get(suggestion) is None
+        ):
             candidates[entity_id] = suggestion
+    counts = Counter(candidates.values())
+    candidates = {old: new for old, new in candidates.items() if counts[new] == 1}
     if not candidates:
         return {}
     usage = await scan.async_entity_usage(hass, list(candidates))
@@ -350,6 +359,8 @@ def _entity_snapshot(entry: er.RegistryEntry) -> dict[str, Any]:
         "area_id": entry.area_id,
         "labels": sorted(entry.labels),
         "aliases": [None if a is er.COMPUTED_NAME else a for a in entry.aliases],
+        "disabled_by": entry.disabled_by.value if entry.disabled_by else None,
+        "hidden_by": entry.hidden_by.value if entry.hidden_by else None,
         "options": {domain: dict(opts) for domain, opts in entry.options.items()},
     }
 
@@ -357,14 +368,24 @@ def _entity_snapshot(entry: er.RegistryEntry) -> dict[str, Any]:
 def _restore_customizations(
     ent_reg: er.EntityRegistry, entity_id: str, snap: dict[str, Any]
 ) -> None:
-    ent_reg.async_update_entity(
-        entity_id,
-        name=snap["name"],
-        icon=snap["icon"],
-        area_id=snap["area_id"],
-        labels=set(snap["labels"]),
-        aliases=[er.COMPUTED_NAME if a is None else a for a in snap["aliases"]],
-    )
+    kwargs: dict[str, Any] = {
+        "name": snap["name"],
+        "icon": snap["icon"],
+        "area_id": snap["area_id"],
+        "labels": set(snap["labels"]),
+        "aliases": [er.COMPUTED_NAME if a is None else a for a in snap["aliases"]],
+    }
+    if "disabled_by" in snap:
+        kwargs["disabled_by"] = (
+            er.RegistryEntryDisabler(snap["disabled_by"])
+            if snap["disabled_by"]
+            else None
+        )
+    if "hidden_by" in snap:
+        kwargs["hidden_by"] = (
+            er.RegistryEntryHider(snap["hidden_by"]) if snap["hidden_by"] else None
+        )
+    ent_reg.async_update_entity(entity_id, **kwargs)
     current = ent_reg.async_get(entity_id)
     for domain in set(current.options if current else {}) - set(snap["options"]):
         ent_reg.async_update_entity_options(entity_id, domain, None)
@@ -376,6 +397,15 @@ def _copy_customizations(
     ent_reg: er.EntityRegistry, old: dict[str, Any], new_entity_id: str
 ) -> None:
     """Give the new entity what the user set on the old one (a snapshot of it)."""
+    old_disabled = old.get("disabled_by")
+    disabled_by = (
+        None
+        if old_disabled in (None, er.RegistryEntryDisabler.DEVICE.value)
+        else er.RegistryEntryDisabler(old_disabled)
+    )
+    hidden_by = (
+        er.RegistryEntryHider(old["hidden_by"]) if old.get("hidden_by") else None
+    )
     ent_reg.async_update_entity(
         new_entity_id,
         name=old["name"],
@@ -383,7 +413,12 @@ def _copy_customizations(
         area_id=old["area_id"],
         labels=set(old["labels"]),
         aliases=[er.COMPUTED_NAME if a is None else a for a in old["aliases"]],
+        disabled_by=disabled_by,
+        hidden_by=hidden_by,
     )
+    current = ent_reg.async_get(new_entity_id)
+    for domain in set(current.options if current else {}) - set(old["options"]):
+        ent_reg.async_update_entity_options(new_entity_id, domain, None)
     for domain, options in old["options"].items():
         ent_reg.async_update_entity_options(new_entity_id, domain, dict(options))
 
@@ -419,17 +454,26 @@ class _ExpectedRenameFilter(logging.Filter):
 
 
 def _hide_expected_recorder_messages(
-    hass: HomeAssistant, renames: set[tuple[str, str]]
+    hass: HomeAssistant,
+    renames: set[tuple[str, str]],
+    on_done: Callable[[], None] | None = None,
 ) -> Callable[[], None]:
     log_filter = _ExpectedRenameFilter(renames)
     loggers = [logging.getLogger(name) for name in _RECORDER_LOGGERS]
     for logger in loggers:
         logger.addFilter(log_filter)
+    removed = False
 
     @callback
     def _remove(_now: Any) -> None:
+        nonlocal removed
+        if removed:
+            return
+        removed = True
         for logger in loggers:
             logger.removeFilter(log_filter)
+        if on_done is not None:
+            on_done()
 
     cancel_timer = async_call_later(hass, _FILTER_SECONDS, _remove)
 
@@ -493,7 +537,8 @@ class SwapManager:
         self.history: dict[str, dict[str, Any]] = {}
         # Meter sum corrections waiting for the recorder to compile their period.
         self.pending: list[dict[str, Any]] = []
-        self._unsubs: list[Any] = []
+        self._unsubs: set[Callable[[], None]] = set()
+        self._lock = asyncio.Lock()
 
     async def async_load(self) -> None:
         data = await self._store.async_load() or {}
@@ -508,9 +553,21 @@ class SwapManager:
 
     @callback
     def async_unload(self) -> None:
-        for unsub in self._unsubs:
+        for unsub in list(self._unsubs):
             unsub()
         self._unsubs.clear()
+
+    @callback
+    def _hide_recorder_messages(self, renames: set[tuple[str, str]]) -> None:
+        unsub: Callable[[], None] | None = None
+
+        @callback
+        def _done() -> None:
+            if unsub is not None:
+                self._unsubs.discard(unsub)
+
+        unsub = _hide_expected_recorder_messages(self.hass, renames, _done)
+        self._unsubs.add(unsub)
 
     async def _async_save(self) -> None:
         await self._store.async_save(
@@ -556,7 +613,7 @@ class SwapManager:
     @callback
     def _schedule(self, item: dict[str, Any], when: Any) -> None:
         async def _run(_now: Any) -> None:
-            self._unsubs.remove(unsub)
+            self._unsubs.discard(unsub)
             if item not in self.pending:
                 return
             result = await energy.async_try_apply(self.hass, item)
@@ -570,10 +627,14 @@ class SwapManager:
         unsub = async_track_point_in_utc_time(
             self.hass, _run, max(when, dt_util.utcnow())
         )
-        self._unsubs.append(unsub)
+        self._unsubs.add(unsub)
 
     async def async_apply(self, plan: Plan) -> str:
         """Apply a plan and return the ID of its backup."""
+        async with self._lock:
+            return await self._async_apply_locked(plan)
+
+    async def _async_apply_locked(self, plan: Plan) -> str:
         hass = self.hass
         ent_reg = er.async_get(hass)
         dev_reg = dr.async_get(hass)
@@ -590,10 +651,12 @@ class SwapManager:
                 "removed": True,
             }
             old_area, old_labels = removed.area_id, set(removed.labels)
-            old_snapshots = {
-                old: deleted.snapshot(deleted.removed_entry(removed, old))
-                for old, _ in plan.pairs
-            }
+            old_snapshots = {}
+            for old, _ in plan.pairs:
+                entry = deleted.removed_entry(removed, old)
+                if entry is None:
+                    raise SwapError(f"{old} does not belong to the old device")
+                old_snapshots[old] = deleted.snapshot(entry)
         else:
             old_device = dev_reg.async_get(plan.old_device_id)
             if old_device is None or new_device is None:
@@ -604,12 +667,22 @@ class SwapManager:
                 "disabled_by": old_device.disabled_by,
             }
             old_area, old_labels = old_device.area_id, set(old_device.labels)
-            old_snapshots = {
-                old: _entity_snapshot(ent_reg.async_get(old)) for old, _ in plan.pairs
-            }
+            old_snapshots = {}
+            for old, _ in plan.pairs:
+                entry = ent_reg.async_get(old)
+                if entry is None:
+                    raise SwapError(f"{old} no longer exists")
+                old_snapshots[old] = _entity_snapshot(entry)
+
+        new_snapshots = {}
+        for _, new in plan.pairs:
+            entry = ent_reg.async_get(new)
+            if entry is None:
+                raise SwapError(f"{new} no longer exists")
+            new_snapshots[new] = _entity_snapshot(entry)
 
         backup_id = uuid.uuid4().hex
-        self.backups[backup_id] = {
+        backup_data = {
             "created": dt_util.utcnow().isoformat(),
             "old_device": old_info,
             "new_device": {
@@ -621,7 +694,7 @@ class SwapManager:
             "pairs": [
                 {
                     "old": old_snapshots[old],
-                    "new": _entity_snapshot(ent_reg.async_get(new)),
+                    "new": new_snapshots[new],
                 }
                 for old, new in plan.pairs
             ],
@@ -642,7 +715,10 @@ class SwapManager:
                 for p in plan.settings
             ],
         }
-        self.history[backup_id] = _history_entry(self.backups[backup_id], plan)
+        # Swaps from already-removed devices cannot be undone, so only keep history.
+        if not plan.from_deleted:
+            self.backups[backup_id] = backup_data
+        self.history[backup_id] = _history_entry(backup_data, plan)
         await self._async_save()
 
         # The new meters continue the old meters' sums from here on. An old meter
@@ -673,9 +749,7 @@ class SwapManager:
             )
 
         # Entities: customizations over, old entry out, new entity takes the old ID.
-        self._unsubs.append(
-            _hide_expected_recorder_messages(hass, {(n, o) for o, n in plan.pairs})
-        )
+        self._hide_recorder_messages({(n, o) for o, n in plan.pairs})
         for old_id, new_id in plan.pairs:
             _copy_customizations(ent_reg, old_snapshots[old_id], new_id)
             if not plan.from_deleted:
@@ -684,18 +758,19 @@ class SwapManager:
             _free_entity_id(hass, new_id)
             ent_reg.async_update_entity(new_id, new_entity_id=old_id)
             _LOGGER.info("%s now continues %s", new_id, old_id)
-            # A tidier ID, chosen by the user: history and statistics move along.
-            if target := plan.new_ids.get(old_id):
-                _free_entity_id(hass, old_id)
-                ent_reg.async_update_entity(old_id, new_entity_id=target)
+        # Tidier IDs in a second pass so a target may reuse a new_id freed above.
+        for old_id, target in plan.new_ids.items():
+            _free_entity_id(hass, old_id)
+            _free_entity_id(hass, target)
+            ent_reg.async_update_entity(old_id, new_entity_id=target)
 
         # Battery Notes and the like: their note moves to the new device.
         try:
             moved = await followers.async_move(hass, plan.old_device_id, new_device)
         except Exception:  # noqa: BLE001 - the swap itself is done, keep going
-            _LOGGER.exception("Moving the battery note failed")
+            _LOGGER.exception("Moving the device note failed")
             moved = None
-        if moved:
+        if moved and backup_id in self.backups:
             self.backups[backup_id]["followers"] = moved
             await self._async_save()
 
@@ -728,7 +803,8 @@ class SwapManager:
             old_info["name"] or old_info["id"],
             new_device.name_by_user or new_device.name or new_device.id,
             len(plan.pairs),
-            [r.where for r in plan.reports] + [f.path for f in plan.files if f.blocked],
+            [r.where for r in plan.reports]
+            + [os.path.basename(f.path) for f in plan.files if f.blocked],
         )
         return backup_id
 
@@ -750,6 +826,10 @@ class SwapManager:
 
     async def async_undo(self, backup_id: str) -> list[str]:
         """Put everything back as it was before the swap; return notes for the user."""
+        async with self._lock:
+            return await self._async_undo_locked(backup_id)
+
+    async def _async_undo_locked(self, backup_id: str) -> list[str]:
         hass = self.hass
         notes: list[str] = []
         backup = self.backups.get(backup_id)
@@ -764,65 +844,33 @@ class SwapManager:
         # swap. A tidier ID goes back to the old ID first, so the old history (which
         # moved along with it) ends up under the old ID again.
         last_states = {}
+        new_ids = backup.get("new_ids", {})
         for pair in backup["pairs"]:
             old, new = pair["old"], pair["new"]
             current = ent_reg.async_get_entity_id(
                 new["entity_id"].split(".", 1)[0], new["platform"], new["unique_id"]
             )
-            last_states[old["entity_id"]] = (
-                hass.states.get(current) if current else None
-            )
+            state = hass.states.get(current) if current else None
+            if current and energy.state_value(state) is None:
+                live = ent_reg.async_get(current)
+                state_class = (
+                    (live.capabilities or {}).get("state_class") if live else None
+                )
+                state = await energy.async_last_known_state(hass, current, state_class)
+            last_states[old["entity_id"]] = state
+            final_id = new_ids.get(old["entity_id"])
             if (
                 current
-                and current not in (old["entity_id"], new["entity_id"])
+                and final_id
+                and current == final_id
+                and current != old["entity_id"]
                 and not ent_reg.async_get(old["entity_id"])
             ):
                 _free_entity_id(hass, current)
                 ent_reg.async_update_entity(current, new_entity_id=old["entity_id"])
 
-        # Undoing moves IDs back, which the recorder again reports as collisions.
-        self._unsubs.append(
-            _hide_expected_recorder_messages(
-                hass,
-                {
-                    (p["old"]["entity_id"], p["new"]["entity_id"])
-                    for p in backup["pairs"]
-                },
-            )
-        )
-
-        # New entities back to their own IDs and settings.
-        for pair in backup["pairs"]:
-            old, new = pair["old"], pair["new"]
-            current = ent_reg.async_get_entity_id(
-                new["entity_id"].split(".", 1)[0], new["platform"], new["unique_id"]
-            )
-            if current is None:
-                continue
-            if current != new["entity_id"]:
-                _free_entity_id(hass, current)
-                ent_reg.async_update_entity(current, new_entity_id=new["entity_id"])
-            _restore_customizations(ent_reg, new["entity_id"], new)
-
-        try:
-            await followers.async_restore(hass, backup.get("followers"))
-        except Exception:  # noqa: BLE001
-            _LOGGER.exception("Moving the battery note back failed")
-            notes.append("Battery Notes: move the note back to the old device by hand")
-
-        new_device = backup["new_device"]
-        if dev_reg.async_get(new_device["id"]):
-            dev_reg.async_update_device(
-                new_device["id"],
-                area_id=new_device["area_id"],
-                labels=set(new_device["labels"]),
-            )
-
-        # Old device back on. If its integration already created the old entities
-        # again (after a restart), they get their IDs back; otherwise reloading the
-        # integration restores them from the deleted entities.
+        # Re-enable the old device before restoring its entities and any device notes.
         old_device = backup["old_device"]
-        reload_entries: set[str] = set()
         if dev_reg.async_get(old_device["id"]):
             disabled_by = old_device["disabled_by"]
             dev_reg.async_update_device(
@@ -831,13 +879,77 @@ class SwapManager:
                 if disabled_by
                 else None,
             )
+
+        # Release old IDs without letting the recorder move old_id's history and
+        # statistics onto new_id (which may have no recorder metadata yet). Removing
+        # the new entry leaves old_id's history intact; after old_id is reclaimed, the
+        # new entry is restored and renamed to its own ID.
+        reload_entries: set[str] = set()
+        removed_new: list[dict[str, Any]] = []
+        fallback_pairs: list[tuple[str, dict[str, Any]]] = []
+        for pair in backup["pairs"]:
+            old, new = pair["old"], pair["new"]
+            domain = new["entity_id"].split(".", 1)[0]
+            current = ent_reg.async_get_entity_id(
+                domain, new["platform"], new["unique_id"]
+            )
+            if current is None:
+                continue
+            has_new_cfg = bool(
+                new["config_entry_id"]
+                and hass.config_entries.async_get_entry(new["config_entry_id"])
+            )
+            if current != new["entity_id"] and has_new_cfg:
+                ent_reg.async_remove(current)
+                _free_entity_id(hass, current)
+                removed_new.append(new)
+                reload_entries.add(new["config_entry_id"])
+            else:
+                fallback_pairs.append((current, new))
+        fallback_renames = {
+            (current, new["entity_id"])
+            for current, new in fallback_pairs
+            if current != new["entity_id"]
+        }
+        if fallback_renames:
+            self._hide_recorder_messages(fallback_renames)
+        for current, new in fallback_pairs:
+            if current != new["entity_id"]:
+                _free_entity_id(hass, current)
+                ent_reg.async_update_entity(current, new_entity_id=new["entity_id"])
+            _restore_customizations(ent_reg, new["entity_id"], new)
+
+        # Old entities reclaim their original IDs before the new ones are restored.
         for pair in backup["pairs"]:
             old = pair["old"]
-            domain = old["entity_id"].split(".", 1)[0]
+            domain, object_id = old["entity_id"].split(".", 1)
             current = ent_reg.async_get_entity_id(
                 domain, old["platform"], old["unique_id"]
             )
             if current is None:
+                old_cfg = (
+                    hass.config_entries.async_get_entry(old["config_entry_id"])
+                    if old["config_entry_id"]
+                    else None
+                )
+                restored = ent_reg.async_get_or_create(
+                    domain,
+                    old["platform"],
+                    old["unique_id"],
+                    suggested_object_id=object_id,
+                    config_entry=old_cfg,
+                    device_id=old_device["id"],
+                )
+                final_old_id = restored.entity_id
+                if restored.entity_id != old["entity_id"] and not ent_reg.async_get(
+                    old["entity_id"]
+                ):
+                    _free_entity_id(hass, restored.entity_id)
+                    ent_reg.async_update_entity(
+                        restored.entity_id, new_entity_id=old["entity_id"]
+                    )
+                    final_old_id = old["entity_id"]
+                _restore_customizations(ent_reg, final_old_id, old)
                 if old["config_entry_id"]:
                     reload_entries.add(old["config_entry_id"])
                 continue
@@ -845,16 +957,61 @@ class SwapManager:
                 _free_entity_id(hass, current)
                 ent_reg.async_update_entity(current, new_entity_id=old["entity_id"])
             _restore_customizations(ent_reg, old["entity_id"], old)
-        # The old entities must exist again before automations referring to them load.
+
+        # Restore removed new entities; because old_id is taken, they never touch it.
+        new_device = backup["new_device"]
+        new_device_id = (
+            new_device["id"] if dev_reg.async_get(new_device["id"]) else None
+        )
+        for new in removed_new:
+            domain, object_id = new["entity_id"].split(".", 1)
+            new_cfg = (
+                hass.config_entries.async_get_entry(new["config_entry_id"])
+                if new["config_entry_id"]
+                else None
+            )
+            restored = ent_reg.async_get_or_create(
+                domain,
+                new["platform"],
+                new["unique_id"],
+                suggested_object_id=object_id,
+                config_entry=new_cfg,
+                device_id=new_device_id,
+            )
+            final_entity_id = restored.entity_id
+            if restored.entity_id != new["entity_id"] and not ent_reg.async_get(
+                new["entity_id"]
+            ):
+                _free_entity_id(hass, restored.entity_id)
+                ent_reg.async_update_entity(
+                    restored.entity_id, new_entity_id=new["entity_id"]
+                )
+                final_entity_id = new["entity_id"]
+            _restore_customizations(ent_reg, final_entity_id, new)
+
+        # Reload affected integrations so live entities re-attach to the restored IDs.
         for entry_id in reload_entries:
             if hass.config_entries.async_get_entry(entry_id):
                 await hass.config_entries.async_reload(entry_id)
+
+        try:
+            await followers.async_restore(hass, backup.get("followers"))
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("Moving the device note back failed")
+            notes.append("device_note_restore_failed")
+
+        if dev_reg.async_get(new_device["id"]):
+            dev_reg.async_update_device(
+                new_device["id"],
+                area_id=new_device["area_id"],
+                labels=set(new_device["labels"]),
+            )
 
         # Files untouched since the swap get their old text back. Files edited since
         # then keep those edits and only have the device references turned back.
         texts = {}
         reverse_map = {new: old for old, new in backup["id_map"].items()}
-        reverse_renames = {new: old for old, new in backup.get("new_ids", {}).items()}
+        reverse_renames = {new: old for old, new in new_ids.items()}
         for kind, f in backup["files"].items():
             current = await hass.async_add_executor_job(_read, f["path"])
             if current is None or current == f["written"]:
@@ -864,10 +1021,7 @@ class SwapManager:
                 kind, f["path"], current, reverse_map, {}, set(), reverse_renames
             )
             if reverted.blocked:
-                notes.append(
-                    f"{f['path']} uses YAML tags, turn its device references back"
-                    " by hand"
-                )
+                notes.append(f"yaml_tags:{os.path.basename(f['path'])}")
             elif reverted.new_text:
                 texts[kind] = (f["path"], reverted.new_text)
         await _async_write_files(hass, texts)

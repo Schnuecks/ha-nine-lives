@@ -91,3 +91,20 @@ def test_unrelated_config_is_unchanged() -> None:
 
     assert result.config == config
     assert result.changes == result.reviews == []
+
+
+def test_non_string_device_and_entity_ids_do_not_crash() -> None:
+    config = {
+        "cards": [
+            {
+                "device_id": ["olddevice", "other"],
+                "entity_id": ["oldentity"],
+                "domain": "sensor",
+                "type": "custom",
+            }
+        ]
+    }
+    result = rewrite(config, ID_MAP, entity_domains={"newentity": "sensor"})
+    assert result.config["cards"][0]["device_id"] == ["newdevice", "other"]
+    assert result.config["cards"][0]["entity_id"] == ["newentity"]
+    assert result.reviews == []

@@ -51,6 +51,8 @@ def battery_from_library(
     devices: list[dict[str, Any]], device: dr.DeviceEntry
 ) -> tuple[str, int] | None:
     """Battery type and count for a device, the most specific library match first."""
+    if not device.manufacturer or not device.model:
+        return None
 
     def same(a: Any, b: Any) -> bool:
         return str(a or "").casefold() == str(b or "").casefold()
@@ -183,16 +185,21 @@ async def async_move(
     }
     # A note the new device got on its own (discovered, accepted) has no history yet:
     # the old note takes its place.
-    _, own = _note_for(hass, new_device.id)
-    if own is not None:
+    own_entry, own = _note_for(hass, new_device.id)
+    if own_entry is not None and own is not None:
         saved["removed"] = {
+            "entry_id": own_entry.entry_id,
             "subentry_id": own.subentry_id,
             "data": dict(own.data),
             "title": own.title,
             "unique_id": own.unique_id,
             "subentry_type": own.subentry_type,
         }
-        hass.config_entries.async_remove_subentry(entry, own.subentry_id)
+        hass.config_entries.async_remove_subentry(own_entry, own.subentry_id)
+        ent_reg = er.async_get(hass)
+        for own_ent in list(ent_reg.entities.values()):
+            if own_ent.config_subentry_id == own.subentry_id:
+                ent_reg.async_remove(own_ent.entity_id)
 
     library = await hass.async_add_executor_job(
         _read_library, hass.config.path(_LIBRARY)
@@ -236,12 +243,13 @@ async def async_restore(hass: HomeAssistant, saved: dict[str, Any] | None) -> No
     sub = entry.subentries.get(saved["subentry_id"]) if entry else None
     if entry is None or sub is None:
         return
+    old_device_id = saved["data"]["device_id"]
     _move_entities(
         hass,
         sub,
         sub.unique_id or "",
-        saved["unique_id"] or "",
-        saved["data"]["device_id"],
+        saved["unique_id"] or f"bn_{old_device_id}",
+        old_device_id,
     )
     hass.config_entries.async_update_subentry(
         entry,
@@ -251,14 +259,22 @@ async def async_restore(hass: HomeAssistant, saved: dict[str, Any] | None) -> No
         unique_id=saved["unique_id"],
     )
     if removed := saved.get("removed"):
-        hass.config_entries.async_add_subentry(
-            entry,
-            ConfigSubentry(
-                data=MappingProxyType(removed["data"]),
-                subentry_id=removed["subentry_id"],
-                subentry_type=removed["subentry_type"],
-                title=removed["title"],
-                unique_id=removed["unique_id"],
-            ),
+        target_entry = (
+            hass.config_entries.async_get_entry(removed["entry_id"])
+            if removed.get("entry_id")
+            else entry
         )
+        if target_entry is not None:
+            hass.config_entries.async_add_subentry(
+                target_entry,
+                ConfigSubentry(
+                    data=MappingProxyType(removed["data"]),
+                    subentry_id=removed["subentry_id"],
+                    subentry_type=removed["subentry_type"],
+                    title=removed["title"],
+                    unique_id=removed["unique_id"],
+                ),
+            )
+            if target_entry.entry_id != entry.entry_id:
+                await _async_reload(hass, target_entry.entry_id)
     await _async_reload(hass, entry.entry_id)

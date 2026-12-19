@@ -4,6 +4,29 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/).
 
+## 1.4.1
+
+### Fixed
+- Undoing a swap no longer moves the old entity's history or long-term statistics onto the
+  new entity when the new entity has no recorder metadata of its own yet.
+- Taking over entities from an already-removed device now preserves their entity options
+  (such as display precision, unit overrides and voice assistant exposure).
+- Undoing a swap now re-enables the old device before moving device notes back, and
+  replaces any existing entities of a new device's own note cleanly during a swap.
+- Prevented concurrent swap or undo runs in both the backend and the panel.
+- Swaps from already-removed devices now show a confirmation message that states the swap
+  cannot be undone, and no longer keep unused backup copies in storage.
+- Tidier ID suggestions now avoid state-machine and duplicate collisions, check config
+  subentries for references, and apply in a second pass so targets can reuse freed IDs.
+- Entity pairing now handles entity IDs without underscores and applies one-sided device
+  class rules symmetrically.
+- Entity visibility and disabled state (`hidden_by` / `disabled_by`) are now preserved
+  across swaps and undos, and leftover options from the new entity are cleared.
+- Device reference rewriting no longer fails on non-string `device_id` or `entity_id`
+  entries in custom configurations, and malformed YAML files report a clean error.
+- The device filter in the panel keeps currently selected devices visible and also filters
+  removed devices; undo notes are now localized in English and German.
+
 ## 1.4.0
 
 ### Added

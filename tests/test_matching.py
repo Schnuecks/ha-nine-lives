@@ -142,3 +142,10 @@ def test_contact_sensors_match_whether_door_or_window() -> None:
         "binary_sensor.fenster": "binary_sensor.myggbett_door",
         "sensor.fenster_battery": "sensor.myggbett_battery",
     }
+
+
+def test_suffix_ignores_domain_prefix_and_one_sided_unit_is_symmetric() -> None:
+    a = _e("sensor.power", "power", "W")
+    b = _e("sensor.plug_power")
+    assert fits(a, b) is True
+    assert fits(b, a) is True

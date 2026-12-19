@@ -5,6 +5,7 @@ meter's statistics, the drop must count as a meter reset, not as negative consum
 """
 
 from datetime import datetime, timedelta
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from freezegun.api import FrozenDateTimeFactory
@@ -173,3 +174,71 @@ async def test_swap_corrects_the_jump_of_a_used_meter(
 
     assert await _sums(hass, p0) == [10.0, 15.0, 17.0]
     manager.async_unload()
+
+
+async def test_undo_keeps_long_term_statistics_when_new_meter_has_none(
+    recorder_mock: Recorder, hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Undo must leave long-term statistics on the old ID even if the new meter never
+    compiled statistics of its own before the swap."""
+    await async_setup_component(hass, "sensor", {})
+    dev_reg = dr.async_get(hass)
+    reg = er.async_get(hass)
+    devices = {}
+    entries = {}
+    for name in ("zha", "matter"):
+        entry = MockConfigEntry(domain=name)
+        entry.add_to_hass(hass)
+        entries[name] = entry
+        devices[name] = dev_reg.async_get_or_create(
+            config_entry_id=entry.entry_id, identifiers={(name, "plug")}
+        ).id
+    reg.async_get_or_create(
+        "sensor",
+        "zha",
+        "old-plug",
+        config_entry=entries["zha"],
+        device_id=devices["zha"],
+        suggested_object_id="washer_energy",
+        capabilities={"state_class": "total_increasing"},
+    )
+    new = reg.async_get_or_create(
+        "sensor",
+        "matter",
+        "new-plug",
+        config_entry=entries["matter"],
+        device_id=devices["matter"],
+        suggested_object_id="new_plug_energy",
+    ).entity_id
+
+    p0 = dt_util.utcnow().replace(minute=0, second=0, microsecond=0) + timedelta(
+        hours=1
+    )
+    period = timedelta(minutes=5)
+    freezer.move_to(p0 + timedelta(minutes=1))
+    hass.states.async_set(OLD, "100", ATTRS)
+    freezer.move_to(p0 + timedelta(minutes=3))
+    hass.states.async_set(OLD, "110", ATTRS)
+    freezer.move_to(p0 + period + timedelta(minutes=1))
+    hass.states.async_set(OLD, "115", ATTRS)
+    await async_wait_recording_done(hass)
+    await _compile(hass, p0)
+    await _compile(hass, p0 + period)
+
+    # New meter was just paired and has no statistics of its own.
+    freezer.move_to(p0 + 2 * period + timedelta(minutes=1))
+    manager = SwapManager(hass)
+    plan = await async_plan(hass, devices["zha"], devices["matter"], [(OLD, new)])
+    backup_id = await manager.async_apply(plan)
+    await async_wait_recording_done(hass)
+
+    with patch.object(hass.config_entries, "async_reload", AsyncMock()):
+        await manager.async_undo(backup_id)
+    await async_wait_recording_done(hass)
+    manager.async_unload()
+
+    assert await _sums(hass, p0) == [10.0, 15.0]
+    stolen = await get_instance(hass).async_add_executor_job(
+        statistics_during_period, hass, p0, None, {new}, "5minute"
+    )
+    assert stolen.get(new, []) == []

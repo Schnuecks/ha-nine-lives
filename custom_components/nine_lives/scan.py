@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -132,14 +133,17 @@ async def async_save_dashboard(
 
 def _yaml_files(config_dir: str) -> list[Path]:
     root = Path(config_dir)
-    files = []
-    for path in root.rglob("*.yaml"):
-        relative = path.relative_to(root)
-        if relative.parts[0] in _SKIP_DIRS:
-            continue
-        if len(relative.parts) == 1 and relative.name in _SKIP_FILES:
-            continue
-        files.append(path)
+    files: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel_dir = Path(dirpath).relative_to(root)
+        if rel_dir == Path("."):
+            dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
+        for name in filenames:
+            if not name.endswith(".yaml"):
+                continue
+            if rel_dir == Path(".") and name in _SKIP_FILES:
+                continue
+            files.append(Path(dirpath) / name)
     return sorted(files)
 
 
@@ -165,33 +169,11 @@ async def async_yaml_reports(
     ]
 
 
-async def async_reference_corpus(hass: HomeAssistant) -> list[str]:
-    """Every text that may name an entity ID, to check whether one is in use."""
-    corpus = list(
-        await hass.async_add_executor_job(_read_all_yaml, hass.config.config_dir)
-    )
-    corpus += [
-        json.dumps(config, default=str) for _, config in await async_dashboards(hass)
-    ]
-    if "energy" in hass.config.components:
-        from homeassistant.components.energy.data import async_get_manager
-
-        manager = await async_get_manager(hass)
-        corpus.append(json.dumps(manager.data or {}, default=str))
-    for entry in hass.config_entries.async_entries():
-        corpus.append(
-            json.dumps({"data": entry.data, "options": entry.options}, default=str)
-        )
-    return corpus
-
-
-def _read_all_yaml(config_dir: str) -> list[str]:
-    texts = list(_read_yaml_files(config_dir).values())
-    for name in ("automations.yaml", "scripts.yaml", "scenes.yaml"):
-        path = Path(config_dir) / name
-        if path.is_file():
-            texts.append(path.read_text(encoding="utf-8"))
-    return texts
+def _subentries_text(entry: Any) -> str:
+    subentries = getattr(entry, "subentries", None)
+    if not subentries:
+        return ""
+    return json.dumps([dict(sub.data) for sub in subentries.values()], default=str)
 
 
 def is_referenced(entity_id: str, corpus: list[str]) -> bool:
@@ -291,6 +273,7 @@ async def async_plan_settings(
     for entry in hass.config_entries.async_entries():
         options_text = json.dumps(dict(entry.options), default=str)
         data_text = json.dumps(dict(entry.data), default=str)
+        sub_text = _subentries_text(entry)
         label = f"{entry.domain} '{entry.title}'"
         if entry.domain in HELPER_DOMAINS and _mentions(options_text, olds):
             original = json.loads(options_text)
@@ -308,7 +291,11 @@ async def async_plan_settings(
                     ],
                 )
             )
-        elif _mentions(options_text, olds) or _mentions(data_text, olds):
+        elif (
+            _mentions(options_text, olds)
+            or _mentions(data_text, olds)
+            or (sub_text and _mentions(sub_text, olds))
+        ):
             reports.append(Report(label, "integration_settings"))
     prefs = await async_energy_prefs(hass)
     if prefs and _mentions(json.dumps(prefs, default=str), olds):
@@ -365,7 +352,7 @@ async def async_entity_usage(
 
     managed = await hass.async_add_executor_job(_read_managed, hass.config.config_dir)
     for name, text in managed.items():
-        note(text, name, not _YAML_TAG_RE.search(text))
+        note(text, name, not YAML_TAG_RE.search(text))
     others = await hass.async_add_executor_job(_read_yaml_files, hass.config.config_dir)
     for name, text in others.items():
         note(text, name, False)
@@ -379,18 +366,20 @@ async def async_entity_usage(
     for entry in hass.config_entries.async_entries():
         label = f"{entry.domain} '{entry.title}'"
         options_text = json.dumps(dict(entry.options), default=str)
+        data_text = json.dumps(dict(entry.data), default=str)
+        sub_text = _subentries_text(entry)
         if entry.domain in HELPER_DOMAINS:
             note(options_text, label, True)
-            note(json.dumps(dict(entry.data), default=str), label, False)
+            note(data_text + sub_text, label, False)
         else:
-            note(options_text + json.dumps(dict(entry.data), default=str), label, False)
+            note(options_text + data_text + sub_text, label, False)
     prefs = await async_energy_prefs(hass)
     if prefs:
         note(json.dumps(prefs, default=str), "energy dashboard", True)
     return usage
 
 
-_YAML_TAG_RE = re.compile(r"(?:^|[\s:\[,-])!\w")
+YAML_TAG_RE = re.compile(r"(?:^|[\s:\[,-])!\w")
 
 
 def _read_managed(config_dir: str) -> dict[str, str]:

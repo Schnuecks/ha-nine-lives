@@ -5,15 +5,20 @@ If a Home Assistant update changes it, they fail before users lose history.
 """
 
 from datetime import timedelta
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from homeassistant.components.recorder import Recorder, get_instance, history
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
+from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.components.recorder.common import (
     async_wait_recording_done,
 )
+
+from custom_components.nine_lives.swap import SwapManager, async_plan
 
 OLD = "sensor.bathroom_temperature"
 
@@ -86,3 +91,55 @@ async def test_removed_entity_leaves_history_for_the_successor(
 
     # The empty entry is the gap while no entity owned the ID.
     assert await _history(hass, OLD) == ["21.0", "", "22.5"]
+
+
+async def test_undo_keeps_history_on_old_entity_when_new_has_none(
+    recorder_mock: Recorder, hass: HomeAssistant
+) -> None:
+    """Undoing a swap must not move old history onto a new entity with no history."""
+    dev_reg = dr.async_get(hass)
+    ent_reg = er.async_get(hass)
+    old_cfg = MockConfigEntry(domain="zha")
+    new_cfg = MockConfigEntry(domain="matter")
+    old_cfg.add_to_hass(hass)
+    new_cfg.add_to_hass(hass)
+    old_dev = dev_reg.async_get_or_create(
+        config_entry_id=old_cfg.entry_id, identifiers={("zha", "old")}
+    )
+    new_dev = dev_reg.async_get_or_create(
+        config_entry_id=new_cfg.entry_id, identifiers={("matter", "new")}
+    )
+    ent_reg.async_get_or_create(
+        "sensor",
+        "zha",
+        "old-temp",
+        config_entry=old_cfg,
+        device_id=old_dev.id,
+        suggested_object_id="bathroom_temperature",
+    )
+    new = ent_reg.async_get_or_create(
+        "sensor",
+        "matter",
+        "new-temp",
+        config_entry=new_cfg,
+        device_id=new_dev.id,
+        suggested_object_id="ikea_temperature",
+    ).entity_id
+
+    # Only the old entity ever recorded history; the new entity has none.
+    hass.states.async_set(OLD, "21.0")
+    await async_wait_recording_done(hass)
+
+    manager = SwapManager(hass)
+    plan = await async_plan(hass, old_dev.id, new_dev.id, [(OLD, new)])
+    backup_id = await manager.async_apply(plan)
+    hass.states.async_set(OLD, "22.5")
+    await async_wait_recording_done(hass)
+
+    with patch.object(hass.config_entries, "async_reload", AsyncMock()):
+        await manager.async_undo(backup_id)
+    await async_wait_recording_done(hass)
+    manager.async_unload()
+
+    assert "21.0" in await _history(hass, OLD)
+    assert await _history(hass, new) == []

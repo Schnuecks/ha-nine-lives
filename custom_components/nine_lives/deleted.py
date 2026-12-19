@@ -13,6 +13,7 @@ are found by their integration and the time they were removed.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
@@ -137,7 +138,8 @@ def removed_devices(hass: HomeAssistant) -> list[RemovedDevice]:
         candidates = [
             e
             for e in ent_reg.deleted_entities.values()
-            if e.config_entry_id == device.config_entry_id
+            if device.config_entry_id is not None
+            and e.config_entry_id == device.config_entry_id
             and abs((e.modified_at - device.modified_at).total_seconds())
             <= SAME_REMOVAL_SECONDS
             and not ent_reg.async_get(e.entity_id)
@@ -230,7 +232,9 @@ def entity_infos(device: RemovedDevice, last: dict[str, State]) -> list[EntityIn
 
 def snapshot(entry: er.DeletedRegistryEntry) -> dict[str, Any]:
     """The settings stored with a deleted entry, like a backup of a live one."""
-    options = entry.options if isinstance(entry.options, dict) else {}
+    options = entry.options if isinstance(entry.options, Mapping) else {}
+    disabled_by = getattr(entry, "disabled_by", None)
+    hidden_by = getattr(entry, "hidden_by", None)
     return {
         "entity_id": entry.entity_id,
         "platform": entry.platform,
@@ -241,5 +245,7 @@ def snapshot(entry: er.DeletedRegistryEntry) -> dict[str, Any]:
         "area_id": entry.area_id,
         "labels": sorted(entry.labels),
         "aliases": [None if a is er.COMPUTED_NAME else a for a in entry.aliases],
+        "disabled_by": disabled_by.value if disabled_by else None,
+        "hidden_by": hidden_by.value if hidden_by else None,
         "options": {domain: dict(opts) for domain, opts in options.items()},
     }
