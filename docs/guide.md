@@ -78,6 +78,9 @@ The preview lists everything before it happens:
 
 - **Entity IDs taken over:** which new entity ends up under which ID.
 - **Devices:** what happens to the area, labels and the old device.
+- **Also on the old device:** integrations that describe the device from the outside, such as
+  battery notes (moved along automatically), and any other entities attached to the old device
+  that stay behind.
 - **References rewritten:** every place in automations, scripts, scenes and dashboards
   where the old device's ID is replaced, and, with a new ID, every place in those, in
   helpers and in the energy dashboard where the old entity ID is replaced.
@@ -133,6 +136,10 @@ has been compiled, so usually within five to six minutes. Until then the panel l
 - The new device gets the area of the old one if it has none, and the old device's labels in
   addition to its own.
 - The old device is disabled, so its remaining entities do not clutter Home Assistant.
+- Notes that describe the device from the outside, such as battery notes, are pointed to the
+  new device so their entities keep their IDs and history and the battery type follows the
+  new model. Other third-party entities attached to the old device stay there and are listed
+  in the preview.
 
 ### Automations, scripts, scenes and dashboards
 

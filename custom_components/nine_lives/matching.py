@@ -46,7 +46,8 @@ class Pairing:
 
 def _suffix(entity_id: str) -> str:
     """The last word of the ID, without a number Home Assistant appended (…_2)."""
-    return re.sub(r"_\d+$", "", entity_id).rsplit("_", 1)[-1]
+    object_id = entity_id.split(".", 1)[-1]
+    return re.sub(r"_\d+$", "", object_id).rsplit("_", 1)[-1]
 
 
 def _score(old: EntityInfo, new: EntityInfo) -> int:
@@ -57,14 +58,13 @@ def _score(old: EntityInfo, new: EntityInfo) -> int:
     if not _same_class(old.device_class, new.device_class):
         # A temperature sensor never replaces a humidity sensor. If only one side has
         # a device class, the unit has to confirm the match (LQI is not illuminance),
-        # or, when the unit is unknown too, the end of the ID.
+        # or, when a unit is unknown, the end of the ID.
         if old.device_class and new.device_class:
             return 0
-        if old.unit is None and new.unit is not None and not same_suffix:
-            return 0
-        if old.unit is not None and old.unit != new.unit:
-            return 0
-        if old.unit is None and new.unit is None and not same_suffix:
+        if old.unit is not None and new.unit is not None:
+            if old.unit != new.unit:
+                return 0
+        elif not same_suffix:
             return 0
     score = 1
     if old.device_class and old.device_class == new.device_class:

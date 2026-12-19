@@ -62,6 +62,10 @@ const STRINGS = {
     reason_integration_settings: "settings of this integration use the old ID",
     apply: "Swap devices",
     confirm: "Swap the devices now? A backup is kept and the swap can be undone.",
+    confirmDeleted: "Take over the removed entries now? This swap cannot be undone.",
+    note_device_note_restore_failed:
+      "The device note could not be moved back automatically; please move it back to the old device by hand.",
+    note_yaml_tags: (file) => `${file} uses YAML tags, turn its device references back by hand.`,
     done: "Done. The new device now uses the old entity IDs.",
     removeHint: "Once everything works, remove the old device from its integration.",
     again: "Swap another device",
@@ -167,6 +171,10 @@ const STRINGS = {
     reason_integration_settings: "Einstellungen dieser Integration nutzen die alte ID",
     apply: "Geräte tauschen",
     confirm: "Geräte jetzt tauschen? Es wird eine Sicherung angelegt, der Tausch lässt sich rückgängig machen.",
+    confirmDeleted: "Gelöschte Einträge jetzt übernehmen? Dieser Tausch lässt sich nicht rückgängig machen.",
+    note_device_note_restore_failed:
+      "Die Gerätenotiz konnte nicht automatisch zurückgezogen werden; bitte von Hand wieder dem alten Gerät zuordnen.",
+    note_yaml_tags: (file) => `${file} nutzt YAML-Tags, bitte die Geräte-Verweise dort von Hand zurückdrehen.`,
     done: "Fertig. Das neue Gerät nutzt jetzt die alten Entity-IDs.",
     removeHint: "Wenn alles läuft, entferne das alte Gerät aus seiner Integration.",
     again: "Weiteres Gerät tauschen",
@@ -252,7 +260,7 @@ class NineLivesPanel extends HTMLElement {
   _deviceName(id) {
     const own = this._device?.(id) || (this._removedList || []).find((d) => d.id === id);
     if (own) return own.name;
-    const d = this._hass.devices[id];
+    const d = this._hass.devices?.[id];
     if (!d) return id;
     return d.name_by_user || d.name || id;
   }
@@ -265,11 +273,11 @@ class NineLivesPanel extends HTMLElement {
   }
 
   // Old device: alphabetical. New device: the most recently added first.
-  _devices(newestFirst) {
+  _devices(newestFirst, keepId = "") {
     const filter = this._state.filter.toLowerCase();
     return this._deviceList
       .map((d) => ({ ...d, label: this._deviceLabel(d) }))
-      .filter((d) => !filter || d.label.toLowerCase().includes(filter))
+      .filter((d) => !filter || d.id === keepId || d.label.toLowerCase().includes(filter))
       .sort((a, b) =>
         newestFirst ? b.created_at.localeCompare(a.created_at) : a.label.localeCompare(b.label)
       );
@@ -286,14 +294,24 @@ class NineLivesPanel extends HTMLElement {
   }
 
   async _loadBackups() {
-    [this._backups, this._pending] = await Promise.all([
-      this._call({ type: "nine_lives/backups" }),
-      this._call({ type: "nine_lives/pending" }),
-    ]);
-    this._render();
-    // Corrections are applied a few minutes after a swap; check back until done.
     clearTimeout(this._refresh);
+    try {
+      [this._backups, this._pending] = await Promise.all([
+        this._call({ type: "nine_lives/backups" }),
+        this._call({ type: "nine_lives/pending" }),
+      ]);
+      this._render();
+    } catch {
+      // Keep polling if meter corrections were still pending before a brief reconnect.
+    }
     if (this._pending.length) this._refresh = setTimeout(() => this._loadBackups(), 60000);
+  }
+
+  connectedCallback() {
+    if (this._hass && this._pending.length) {
+      clearTimeout(this._refresh);
+      this._refresh = setTimeout(() => this._loadBackups(), 60000);
+    }
   }
 
   disconnectedCallback() {
@@ -312,6 +330,11 @@ class NineLivesPanel extends HTMLElement {
 
   _reason(code) {
     return this._t[`reason_${code}`] || code;
+  }
+
+  _note(note) {
+    if (note.startsWith("yaml_tags:")) return this._t.note_yaml_tags(note.slice("yaml_tags:".length));
+    return this._t[`note_${note}`] || note;
   }
 
   _chosenPairs() {
@@ -400,22 +423,40 @@ class NineLivesPanel extends HTMLElement {
   }
 
   async _apply() {
-    if (!confirm(this._t.confirm)) return;
-    await this._call({ type: "nine_lives/apply", ...this._ids(), pairs: this._chosenPairs() });
-    this._go("done");
-    this._loadBackups();
+    if (this._state.busy) return;
+    const prompt = this._state.plan?.from_deleted ? this._t.confirmDeleted : this._t.confirm;
+    if (!confirm(prompt)) return;
+    this._state.busy = true;
+    this._render();
+    try {
+      await this._call({ type: "nine_lives/apply", ...this._ids(), pairs: this._chosenPairs() });
+      this._go("done");
+      this._loadBackups();
+    } finally {
+      this._state.busy = false;
+      this._render();
+    }
   }
 
   async _undo(backupId) {
+    if (this._state.busy) return;
     if (!confirm(this._t.undoConfirm)) return;
-    const result = await this._call({ type: "nine_lives/undo", backup_id: backupId });
-    this._state.message = [this._t.undone, ...result.notes].join(" ");
-    this._loadBackups();
+    this._state.busy = true;
+    this._render();
+    try {
+      const result = await this._call({ type: "nine_lives/undo", backup_id: backupId });
+      this._state.message = [this._t.undone, ...result.notes.map((n) => this._note(n))].join(" ");
+      this._loadBackups();
+    } finally {
+      this._state.busy = false;
+      this._render();
+    }
   }
 
   _go(step) {
     this._state.step = step;
     this._state.error = null;
+    this._state.message = null;
     this._render();
   }
 
@@ -437,7 +478,7 @@ class NineLivesPanel extends HTMLElement {
   }
 
   _removedLabel(d) {
-    const area = d.area_id && this._hass.areas[d.area_id]?.name;
+    const area = d.area_id && this._hass.areas?.[d.area_id]?.name;
     const when = new Date(d.removed_at).toLocaleString(this._locale());
     return [d.name, area, `${this._t.removedAt} ${when}`, `${this._t.entities}: ${d.entities.length}`]
       .filter(Boolean)
@@ -472,7 +513,7 @@ class NineLivesPanel extends HTMLElement {
   }
 
   _deviceLabel(d) {
-    const area = d.area_id && this._hass.areas[d.area_id]?.name;
+    const area = d.area_id && this._hass.areas?.[d.area_id]?.name;
     const parts = [
       [d.manufacturer, d.model].filter(Boolean).join(" "),
       area,
@@ -492,7 +533,12 @@ class NineLivesPanel extends HTMLElement {
   }
 
   async _identify(entityId) {
-    await this._hass.callService("button", "press", { entity_id: entityId });
+    try {
+      await this._hass.callService("button", "press", { entity_id: entityId });
+    } catch (err) {
+      this._state.error = err.message || String(err);
+      this._render();
+    }
   }
 
   _identifyButton(deviceId, role) {
@@ -506,7 +552,7 @@ class NineLivesPanel extends HTMLElement {
     const t = this._t;
     const options = (selected, exclude, newestFirst) =>
       `<option value="">${esc(t.choose)}</option>` +
-      this._devices(newestFirst)
+      this._devices(newestFirst, selected)
         .filter((d) => d.id !== exclude)
         .map(
           (d) =>
@@ -518,14 +564,17 @@ class NineLivesPanel extends HTMLElement {
     const newDevice = this._device(s.newId);
     const mixedUp =
       !s.fromDeleted && oldDevice && newDevice && oldDevice.created_at > newDevice.created_at;
-    const removed = this._removedList || [];
+    const filter = s.filter.toLowerCase();
+    const removed = (this._removedList || [])
+      .map((d) => ({ ...d, label: this._removedLabel(d) }))
+      .filter((d) => !filter || d.id === s.oldId || d.label.toLowerCase().includes(filter));
     const oldSelect = s.fromDeleted
       ? `<p class="muted">${esc(t.removedHint)}</p>` +
-        (removed.length
+        ((this._removedList || []).length
           ? `<select id="old"><option value="">${esc(t.choose)}</option>${removed
               .map(
                 (d) =>
-                  `<option value="${esc(d.id)}" ${d.id === s.oldId ? "selected" : ""}>${esc(this._removedLabel(d))}</option>`
+                  `<option value="${esc(d.id)}" ${d.id === s.oldId ? "selected" : ""}>${esc(d.label)}</option>`
               )
               .join("")}</select>`
           : `<p class="warn">${esc(t.noRemoved)}</p>`)
@@ -661,8 +710,8 @@ class NineLivesPanel extends HTMLElement {
       ${reports.length ? `<h3 class="warn">${esc(t.manual)}</h3>` + list(reports, (r) => `<li>${esc(r.where)}: ${esc(this._reason(r.reason))}</li>`) : ""}
       ${this._backupNote()}
       <div class="actions">
-        <button id="back">${esc(t.back)}</button>
-        <button id="apply" class="primary" ${risky && !this._state.applyAck ? "disabled" : ""}>${esc(t.apply)}</button>
+        <button id="back" ${this._state.busy ? "disabled" : ""}>${esc(t.back)}</button>
+        <button id="apply" class="primary" ${this._state.busy || (risky && !this._state.applyAck) ? "disabled" : ""}>${esc(t.apply)}</button>
       </div>`;
   }
 
@@ -709,7 +758,7 @@ class NineLivesPanel extends HTMLElement {
       ${section(t.dReviews, b.reviews.map((r) => `<li>${esc(r.path)}: ${esc(r.reason)}</li>`))}
       ${section(t.dReports, b.reports.map((r) => `<li>${esc(r.where)}: ${esc(this._reason(r.reason))}</li>`))}
       ${section(t.dCorrections, corrections)}
-      ${section(t.dNotes, (b.notes || []).map((n) => `<li>${esc(n)}</li>`))}
+      ${section(t.dNotes, (b.notes || []).map((n) => `<li>${esc(this._note(n))}</li>`))}
     </div>`;
   }
 
@@ -731,7 +780,7 @@ class NineLivesPanel extends HTMLElement {
                 ? ` · ${esc(t.oldRemoved)}`
                 : ""
           }</span></span>
-          ${b.can_undo ? `<button data-undo="${esc(b.backup_id)}">${esc(t.undo)}</button>` : ""}</summary>
+          ${b.can_undo ? `<button data-undo="${esc(b.backup_id)}" ${this._state.busy ? "disabled" : ""}>${esc(t.undo)}</button>` : ""}</summary>
           ${this._renderSwapDetails(b)}</details></li>`
       )
       .join("")}</ul>`;
@@ -804,7 +853,7 @@ class NineLivesPanel extends HTMLElement {
       this._compare();
     });
     this.shadowRoot.querySelectorAll("button[data-identify]").forEach((el) =>
-      el.addEventListener("click", (e) => this._identify(e.target.dataset.identify))
+      el.addEventListener("click", () => this._identify(el.dataset.identify))
     );
     on("#back", "click", () => this._go(this._state.step === "preview" ? "pairs" : "select"));
     on("#preview", "click", () => this._preview());
@@ -826,7 +875,7 @@ class NineLivesPanel extends HTMLElement {
         // The button sits in the summary; keep it from opening the details.
         e.preventDefault();
         this._state.message = null;
-        this._undo(e.target.dataset.undo);
+        this._undo(el.dataset.undo);
       })
     );
     this.shadowRoot.querySelectorAll("details[data-swap]").forEach((el) =>

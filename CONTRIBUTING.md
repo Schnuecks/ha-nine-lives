@@ -35,6 +35,8 @@ The pull request template has a short checklist for this.
 | `custom_components/nine_lives/matching.py` | Pairing old and new entities |
 | `custom_components/nine_lives/references.py` | Rewriting device references in configs |
 | `custom_components/nine_lives/scan.py` | Dashboards, YAML files, where an entity ID is used |
+| `custom_components/nine_lives/deleted.py` | Swaps from devices already removed from Home Assistant |
+| `custom_components/nine_lives/followers.py` | Device notes that follow a swap to the new device |
 | `custom_components/nine_lives/swap.py` | Planning, applying and undoing a swap, backups |
 | `custom_components/nine_lives/energy.py` | Meter sum corrections |
 | `custom_components/nine_lives/notice.py` | The notification after a swap |

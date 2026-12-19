@@ -93,13 +93,18 @@ def rewrite(
                 if new_key != key:
                     changes.append(Change(child, key, new_key))
                 result[new_key] = walk(value, child)
-            if node.keys() >= _DEVICE_AUTOMATION_KEYS and node["device_id"] in id_map:
+            device_id = node.get("device_id")
+            if (
+                node.keys() >= _DEVICE_AUTOMATION_KEYS
+                and isinstance(device_id, str)
+                and device_id in id_map
+            ):
                 domain = node["domain"]
                 entity = result.get("entity_id")
-                if (
-                    domain not in new_integrations
-                    and entity_domains.get(entity) != domain
-                ):
+                entity_domain = (
+                    entity_domains.get(entity) if isinstance(entity, str) else None
+                )
+                if domain not in new_integrations and entity_domain != domain:
                     if "condition" in node:
                         kind = "condition"
                     elif "trigger" in node or "platform" in node:

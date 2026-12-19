@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from homeassistant.components import persistent_notification
 from homeassistant.components.lovelace.const import LOVELACE_DATA
+from homeassistant.config_entries import ConfigSubentryData
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -187,10 +188,11 @@ async def test_old_entity_comes_back_with_its_registry_id(
         notes = await manager.async_undo(backup_id)
 
     assert notes == []
-    reload.assert_awaited_once()
+    assert reload.await_count == 2
     assert ent_reg.async_get("sensor.ikea_temperature").unique_id == "ikea-temp"
+    assert ent_reg.async_get("sensor.ikea_temperature").id == setup["new_temp"].id
     assert ent_reg.async_get("sensor.ikea_temperature").name is None
-    assert ent_reg.async_get(OLD_TEMP) is None
+    assert ent_reg.async_get(OLD_TEMP).id == setup["old_temp"].id
 
     # What the integration does on reload: create the entity again.
     restored = ent_reg.async_get_or_create(
@@ -531,6 +533,7 @@ async def test_removed_device_is_found_with_its_entities(
 
 async def test_swap_from_a_removed_device(hass: HomeAssistant, setup) -> None:
     ent_reg = er.async_get(hass)
+    ent_reg.async_update_entity_options(OLD_TEMP, "sensor", {"display_precision": 1})
     await _remove_old_device(hass, setup)
     manager = SwapManager(hass)
 
@@ -543,12 +546,14 @@ async def test_swap_from_a_removed_device(hass: HomeAssistant, setup) -> None:
     taken_over = ent_reg.async_get(OLD_TEMP)
     assert taken_over.unique_id == "ikea-temp"
     assert (taken_over.name, taken_over.icon) == ("Bad", "mdi:shower")
+    assert taken_over.options["sensor"] == {"display_precision": 1}
     assert ent_reg.async_get(OLD_BATTERY).unique_id == "ikea-battery"
     text = setup["automations"].read_text(encoding="utf-8")
     assert setup["old_dev"].id not in text
     assert setup["old_temp"].id not in text
-    # The old device cannot return, so there is nothing to undo.
+    # The old device cannot return, so there is nothing to undo and no backup kept.
     assert manager.history[swap_id]["from_deleted"]
+    assert swap_id not in manager.backups
     assert not manager.can_undo(swap_id)
 
 
@@ -699,3 +704,107 @@ async def test_removed_entity_id_used_by_an_earlier_device_too(
 
     assert plan.id_map[removed_light.id] == new_light.id
     assert ent_reg.async_get("light.dining").unique_id == "ABCDEF-0C-33-33-MatterLight"
+
+
+async def test_tidier_id_may_reuse_a_freed_new_entity_id(
+    hass: HomeAssistant, setup
+) -> None:
+    """A tidier ID targeting a later pair's new_id succeeds in the second pass."""
+    ent_reg = er.async_get(hass)
+    manager = SwapManager(hass)
+    plan = await async_plan(
+        hass,
+        setup["old_dev"].id,
+        setup["new_dev"].id,
+        setup["pairs"],
+        {OLD_TEMP: "sensor.ikea_battery"},
+    )
+    backup_id = await manager.async_apply(plan)
+
+    assert ent_reg.async_get("sensor.ikea_battery").unique_id == "ikea-temp"
+    assert ent_reg.async_get(OLD_BATTERY).unique_id == "ikea-battery"
+
+    with patch.object(hass.config_entries, "async_reload", AsyncMock()):
+        await manager.async_undo(backup_id)
+    assert ent_reg.async_get("sensor.ikea_temperature").unique_id == "ikea-temp"
+    assert ent_reg.async_get("sensor.ikea_battery").unique_id == "ikea-battery"
+    assert ent_reg.async_get(OLD_TEMP).unique_id == "aqara-temp"
+
+
+async def test_suggest_ids_skips_state_collisions_and_duplicates(
+    hass: HomeAssistant, setup
+) -> None:
+    hass.states.async_set(OLD_TEMP, "21", {"friendly_name": "Bad"})
+    hass.states.async_set(OLD_BATTERY, "90", {"friendly_name": "Bad"})
+    assert await async_suggest_ids(hass, [OLD_TEMP, OLD_BATTERY]) == {}
+
+    hass.states.async_set(OLD_TEMP, "21", {"friendly_name": "Bad Temperatur"})
+    hass.states.async_set("sensor.bad_temperatur", "1")
+    assert await async_suggest_ids(hass, [OLD_TEMP]) == {}
+
+
+async def test_hidden_disabled_and_extra_options_follow_swap(
+    hass: HomeAssistant, setup
+) -> None:
+    ent_reg = er.async_get(hass)
+    ent_reg.async_update_entity(OLD_TEMP, hidden_by=er.RegistryEntryHider.USER)
+    ent_reg.async_update_entity(
+        "sensor.ikea_temperature",
+        disabled_by=er.RegistryEntryDisabler.INTEGRATION,
+    )
+    ent_reg.async_update_entity_options(
+        "sensor.ikea_temperature", "sensor", {"display_precision": 2}
+    )
+
+    manager = SwapManager(hass)
+    plan = await async_plan(
+        hass, setup["old_dev"].id, setup["new_dev"].id, setup["pairs"]
+    )
+    backup_id = await manager.async_apply(plan)
+
+    swapped = ent_reg.async_get(OLD_TEMP)
+    assert swapped.disabled_by is None
+    assert swapped.hidden_by is er.RegistryEntryHider.USER
+    assert "sensor" not in swapped.options
+
+    with patch.object(hass.config_entries, "async_reload", AsyncMock()):
+        await manager.async_undo(backup_id)
+    reverted = ent_reg.async_get("sensor.ikea_temperature")
+    assert reverted.disabled_by is er.RegistryEntryDisabler.INTEGRATION
+    assert reverted.hidden_by is None
+    assert reverted.options["sensor"] == {"display_precision": 2}
+
+
+async def test_subentry_references_block_tidier_id(hass: HomeAssistant, setup) -> None:
+    entry = MockConfigEntry(
+        domain="other_integration",
+        title="Extra",
+        subentries_data=[
+            ConfigSubentryData(
+                data={"entity_id": OLD_TEMP},
+                subentry_type="item",
+                title="Item",
+                unique_id="item-1",
+            )
+        ],
+    )
+    entry.add_to_hass(hass)
+    hass.states.async_set(OLD_TEMP, "21", {"friendly_name": "Bad Temperatur"})
+
+    assert await async_suggest_ids(hass, [OLD_TEMP]) == {}
+    with pytest.raises(SwapError, match="other_integration"):
+        await async_plan(
+            hass,
+            setup["old_dev"].id,
+            setup["new_dev"].id,
+            setup["pairs"],
+            {OLD_TEMP: "sensor.bad_temperatur"},
+        )
+
+
+async def test_malformed_yaml_raises_swap_error(hass: HomeAssistant, setup) -> None:
+    setup["automations"].write_text(
+        f"device_id: {setup['old_dev'].id}\n  bad: [unclosed\n", encoding="utf-8"
+    )
+    with pytest.raises(SwapError, match="automations.yaml"):
+        await async_plan(hass, setup["old_dev"].id, setup["new_dev"].id, setup["pairs"])

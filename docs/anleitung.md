@@ -84,6 +84,9 @@ Die Vorschau zeigt alles, bevor es passiert:
 
 - **Übernommene Entity-IDs:** welche neue Entität unter welcher ID landet.
 - **Geräte:** was mit Bereich, Labels und dem alten Gerät geschieht.
+- **Außerdem am alten Gerät:** Integrationen, die das Gerät von außen beschreiben – etwa
+  Batterie-Notizen (ziehen automatisch mit) – sowie sonstige Entitäten am alten Gerät, die
+  dort bleiben.
 - **Umgeschriebene Verweise:** jede Stelle in Automationen, Skripten, Szenen und Dashboards,
   an der die ID des alten Geräts ersetzt wird, und bei einer neuen ID jede Stelle dort, in
   Helfern und im Energie-Dashboard, an der die alte Entity-ID ersetzt wird.
@@ -142,6 +145,10 @@ Neustart. Unterschiedliche Einheiten (Wh und kWh) werden umgerechnet.
   seinen eigenen die Labels des alten.
 - Das alte Gerät wird deaktiviert, damit seine übrigen Entitäten Home Assistant nicht
   zumüllen.
+- Notizen, die das Gerät von außen beschreiben (etwa Batterie-Notizen), werden auf das neue
+  Gerät umgehängt, sodass ihre Entitäten IDs und Verlauf behalten und der Batterietyp dem
+  neuen Modell folgt. Weitere fremde Entitäten am alten Gerät bleiben dort und werden in der
+  Vorschau genannt.
 
 ### Automationen, Skripte, Szenen und Dashboards
 
