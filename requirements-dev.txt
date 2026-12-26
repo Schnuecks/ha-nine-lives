@@ -1,5 +1,5 @@
 pytest-homeassistant-custom-component==0.13.375
-ruff==0.17.6
+ruff==0.17.8
 home-assistant-frontend==20261125.5
 # habluetooth 10 removed recover_adapter, which the test plugin still patches
 habluetooth<10
