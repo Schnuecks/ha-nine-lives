@@ -4,6 +4,12 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Changed
+- Set the category "Helpers" in the integration manifest, so the integration can be browsed by
+  category in the Marketplace catalog.
+
 ## 1.4.1
 
 ### Fixed

@@ -7,6 +7,9 @@
     "persistent_notification",
     "recorder"
   ],
+  "categories": [
+    "helpers"
+  ],
   "codeowners": [
     "@Schnuecks"
   ],
