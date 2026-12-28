@@ -135,6 +135,9 @@ has been compiled, so usually within five to six minutes. Until then the panel l
 
 - The new device gets the area of the old one if it has none, and the old device's labels in
   addition to its own.
+- An entity without a name of its own, often the main one of a device, cannot have an area of
+  its own in Home Assistant. If the old entity had one, it goes to the new device, unless that
+  is already in another area. The preview tells you which.
 - The old device is disabled, so its remaining entities do not clutter Home Assistant.
 - Notes that describe the device from the outside, such as battery notes, are pointed to the
   new device so their entities keep their IDs and history and the battery type follows the

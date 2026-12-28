@@ -143,6 +143,9 @@ Neustart. Unterschiedliche Einheiten (Wh und kWh) werden umgerechnet.
 
 - Das neue Gerät bekommt den Bereich des alten, falls es noch keinen hat, und zusätzlich zu
   seinen eigenen die Labels des alten.
+- Eine Entität ohne eigenen Namen, oft die wichtigste eines Geräts, kann in Home Assistant
+  keinen eigenen Bereich haben. Hatte die alte Entität einen, geht er an das neue Gerät, außer
+  dieses ist schon in einem anderen Bereich. Die Vorschau zeigt, was passiert.
 - Das alte Gerät wird deaktiviert, damit seine übrigen Entitäten Home Assistant nicht
   zumüllen.
 - Notizen, die das Gerät von außen beschreiben (etwa Batterie-Notizen), werden auf das neue

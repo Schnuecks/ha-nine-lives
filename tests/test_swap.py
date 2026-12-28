@@ -812,3 +812,199 @@ async def test_malformed_yaml_raises_swap_error(hass: HomeAssistant, setup) -> N
     )
     with pytest.raises(SwapError, match="automations.yaml"):
         await async_plan(hass, setup["old_dev"].id, setup["new_dev"].id, setup["pairs"])
+
+
+async def _undo(hass: HomeAssistant, manager: SwapManager, backup_id: str) -> list[str]:
+    with patch.object(
+        hass.config_entries, "async_reload", AsyncMock(return_value=True)
+    ):
+        return await manager.async_undo(backup_id)
+
+
+def _give_own_area(hass: HomeAssistant, entity_id: str, name: str) -> str:
+    """Put an entity with a name of its own into an area of its own."""
+    area = ar.async_get(hass).async_create(name)
+    ent_reg = er.async_get(hass)
+    ent_reg.async_get_or_create(
+        "sensor",
+        ent_reg.async_get(entity_id).platform,
+        ent_reg.async_get(entity_id).unique_id,
+        original_name="Reading",
+    )
+    ent_reg.async_update_entity(entity_id, name=None, area_id=area.id)
+    return area.id
+
+
+async def test_own_area_stays_with_a_named_entity(hass: HomeAssistant, setup) -> None:
+    ent_reg = er.async_get(hass)
+    kitchen = ar.async_get(hass).async_create("Kitchen").id
+    ent_reg.async_update_entity(OLD_TEMP, area_id=kitchen)
+    manager = SwapManager(hass)
+    plan = await async_plan(
+        hass, setup["old_dev"].id, setup["new_dev"].id, setup["pairs"]
+    )
+    assert plan.areas == []
+
+    backup_id = await manager.async_apply(plan)
+
+    assert ent_reg.async_get(OLD_TEMP).area_id == kitchen
+    assert dr.async_get(hass).async_get(setup["new_dev"].id).area_id == "bathroom"
+
+    assert await _undo(hass, manager, backup_id) == []
+    assert ent_reg.async_get(OLD_TEMP).area_id == kitchen
+    assert ent_reg.async_get("sensor.ikea_temperature").area_id is None
+
+
+async def test_area_of_an_unnamed_entity_goes_to_the_device(
+    hass: HomeAssistant, setup
+) -> None:
+    """Home Assistant refuses it on the entity; the swap must not stop halfway.
+
+    The second pair has the area, so without the check the first one was already
+    swapped when the error came, and the automation still used the old device.
+    """
+    ent_reg = er.async_get(hass)
+    kitchen = _give_own_area(hass, OLD_BATTERY, "Kitchen")
+    manager = SwapManager(hass)
+    plan = await async_plan(
+        hass, setup["old_dev"].id, setup["new_dev"].id, setup["pairs"]
+    )
+    expected = {
+        "entity_id": OLD_BATTERY,
+        "area": "Kitchen",
+        "device_area": "Kitchen",
+        "moves": True,
+    }
+    assert plan.as_dict()["areas"] == [expected]
+
+    backup_id = await manager.async_apply(plan)
+
+    assert ent_reg.async_get(OLD_BATTERY).unique_id == "ikea-battery"
+    assert ent_reg.async_get(OLD_BATTERY).area_id is None
+    new_dev = dr.async_get(hass).async_get(setup["new_dev"].id)
+    assert (new_dev.area_id, new_dev.labels) == (kitchen, {"climate"})
+    assert setup["old_dev"].id not in setup["automations"].read_text(encoding="utf-8")
+    assert manager.history[backup_id]["areas"] == [expected]
+
+    assert await _undo(hass, manager, backup_id) == []
+    assert ent_reg.async_get(OLD_BATTERY).unique_id == "aqara-battery"
+    assert ent_reg.async_get(OLD_BATTERY).area_id == kitchen
+    assert dr.async_get(hass).async_get(setup["new_dev"].id).area_id is None
+
+
+async def test_new_device_keeps_its_area(hass: HomeAssistant, setup) -> None:
+    ent_reg = er.async_get(hass)
+    dev_reg = dr.async_get(hass)
+    _give_own_area(hass, OLD_TEMP, "Kitchen")
+    hall = ar.async_get(hass).async_create("Hall").id
+    dev_reg.async_update_device(setup["new_dev"].id, area_id=hall)
+    plan = await async_plan(
+        hass,
+        setup["old_dev"].id,
+        setup["new_dev"].id,
+        setup["pairs"],
+        {OLD_TEMP: "sensor.cooker"},
+    )
+
+    await SwapManager(hass).async_apply(plan)
+
+    assert [(a.entity_id, a.area, a.device_area, a.moves) for a in plan.areas] == [
+        ("sensor.cooker", "Kitchen", "Hall", False)
+    ]
+    assert ent_reg.async_get("sensor.cooker").area_id is None
+    assert dev_reg.async_get(setup["new_dev"].id).area_id == hall
+
+
+async def test_only_one_area_fits_the_new_device(hass: HomeAssistant, setup) -> None:
+    kitchen = _give_own_area(hass, OLD_TEMP, "Kitchen")
+    _give_own_area(hass, OLD_BATTERY, "Hall")
+    plan = await async_plan(
+        hass, setup["old_dev"].id, setup["new_dev"].id, setup["pairs"]
+    )
+
+    await SwapManager(hass).async_apply(plan)
+
+    assert [(a.area, a.device_area, a.moves) for a in plan.areas] == [
+        ("Kitchen", "Kitchen", True),
+        ("Hall", "Kitchen", False),
+    ]
+    assert dr.async_get(hass).async_get(setup["new_dev"].id).area_id == kitchen
+
+
+async def test_undo_skips_deleted_areas_and_labels(hass: HomeAssistant, setup) -> None:
+    ent_reg = er.async_get(hass)
+    dev_reg = dr.async_get(hass)
+    area_reg = ar.async_get(hass)
+    label_reg = lr.async_get(hass)
+    kitchen = area_reg.async_create("Kitchen").id
+    wet = label_reg.async_create("Wet").label_id
+    ent_reg.async_update_entity(OLD_TEMP, area_id=kitchen, labels={wet, "climate"})
+    dev_reg.async_update_device(
+        setup["new_dev"].id, area_id=kitchen, labels={wet, "climate"}
+    )
+    manager = SwapManager(hass)
+    plan = await async_plan(
+        hass, setup["old_dev"].id, setup["new_dev"].id, setup["pairs"]
+    )
+    backup_id = await manager.async_apply(plan)
+    area_reg.async_delete(kitchen)
+    label_reg.async_delete(wet)
+    await hass.async_block_till_done()
+
+    notes = await _undo(hass, manager, backup_id)
+
+    assert notes == [f"area_gone:{kitchen}", f"label_gone:{wet}"]
+    assert manager.history[backup_id]["notes"] == notes
+    old_temp = ent_reg.async_get(OLD_TEMP)
+    assert old_temp.unique_id == "aqara-temp"
+    assert (old_temp.name, old_temp.area_id) == ("Bad", None)
+    assert old_temp.labels == {"climate"}
+    new_dev = dev_reg.async_get(setup["new_dev"].id)
+    assert (new_dev.area_id, new_dev.labels) == (None, {"climate"})
+    assert setup["old_dev"].id in setup["automations"].read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("old_backup", [False, True])
+async def test_undo_gives_the_new_entity_its_own_area_back(
+    hass: HomeAssistant, setup, old_backup: bool
+) -> None:
+    """Undo creates the entry again; without its name the area would be refused."""
+    ent_reg = er.async_get(hass)
+    hall = _give_own_area(hass, "sensor.ikea_temperature", "Hall")
+    manager = SwapManager(hass)
+    plan = await async_plan(
+        hass, setup["old_dev"].id, setup["new_dev"].id, setup["pairs"]
+    )
+    backup_id = await manager.async_apply(plan)
+    if old_backup:
+        # Backups from before 1.4.2 do not have these.
+        for pair in manager.backups[backup_id]["pairs"]:
+            for snap in pair.values():
+                del snap["original_name"], snap["has_entity_name"]
+
+    assert await _undo(hass, manager, backup_id) == []
+
+    restored = ent_reg.async_get("sensor.ikea_temperature")
+    assert (restored.unique_id, restored.area_id) == ("ikea-temp", hall)
+    assert restored.original_name == "Reading"
+
+
+async def test_undo_when_an_unnamed_entity_had_an_area(
+    hass: HomeAssistant, setup
+) -> None:
+    """Home Assistant keeps such areas from before 2026.10 but refuses new ones."""
+    ent_reg = er.async_get(hass)
+    _give_own_area(hass, "sensor.ikea_temperature", "Hall")
+    ent_reg.async_get_or_create("sensor", "matter", "ikea-temp", original_name=None)
+    assert ent_reg.async_get("sensor.ikea_temperature").area_id == "hall"
+    manager = SwapManager(hass)
+    plan = await async_plan(
+        hass, setup["old_dev"].id, setup["new_dev"].id, setup["pairs"]
+    )
+    backup_id = await manager.async_apply(plan)
+
+    notes = await _undo(hass, manager, backup_id)
+
+    assert notes == ["area_needs_name:sensor.ikea_temperature"]
+    assert ent_reg.async_get("sensor.ikea_temperature").area_id is None
+    assert ent_reg.async_get(OLD_TEMP).unique_id == "aqara-temp"

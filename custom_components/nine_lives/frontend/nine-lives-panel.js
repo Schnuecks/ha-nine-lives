@@ -42,6 +42,10 @@ const STRINGS = {
     deviceChanges: "Devices",
     deviceArea: "The new device gets the area and labels of the old one.",
     deviceDisable: "The old device is disabled.",
+    areaMoves: (a) =>
+      `Area "${a.area}" of ${a.entity_id} moves to the new device: the new entity has no name of its own, so Home Assistant allows the area only there.`,
+    areaDropped: (a) =>
+      `Area "${a.area}" of ${a.entity_id} is not taken over: the new entity has no name of its own and gets the area of the new device, "${a.device_area}".`,
     refs: "References rewritten",
     noRefs: "No automation, script, scene or dashboard refers to the old device.",
     reviews: "Please check afterwards",
@@ -66,6 +70,10 @@ const STRINGS = {
     note_device_note_restore_failed:
       "The device note could not be moved back automatically; please move it back to the old device by hand.",
     note_yaml_tags: (file) => `${file} uses YAML tags, turn its device references back by hand.`,
+    note_area_gone: (area) => `The area ${area} no longer exists and was not restored.`,
+    note_label_gone: (label) => `The label ${label} no longer exists and was not restored.`,
+    note_area_needs_name: (entity) =>
+      `${entity} did not get its own area back: it has no name of its own, so Home Assistant allows the area only on its device.`,
     done: "Done. The new device now uses the old entity IDs.",
     removeHint: "Once everything works, remove the old device from its integration.",
     again: "Swap another device",
@@ -73,6 +81,7 @@ const STRINGS = {
     noHistory: "No swaps yet.",
     dEntities: "Entities",
     dChanges: "References rewritten",
+    dAreas: "Areas",
     dReviews: "Flagged for review",
     dReports: "Left for manual editing",
     dCorrections: "Meter corrections",
@@ -151,6 +160,10 @@ const STRINGS = {
     deviceChanges: "Geräte",
     deviceArea: "Das neue Gerät bekommt Bereich und Labels des alten.",
     deviceDisable: "Das alte Gerät wird deaktiviert.",
+    areaMoves: (a) =>
+      `Bereich „${a.area}“ von ${a.entity_id} geht an das neue Gerät: Die neue Entität hat keinen eigenen Namen, deshalb erlaubt Home Assistant den Bereich nur dort.`,
+    areaDropped: (a) =>
+      `Bereich „${a.area}“ von ${a.entity_id} wird nicht übernommen: Die neue Entität hat keinen eigenen Namen und bekommt den Bereich des neuen Geräts, „${a.device_area}“.`,
     refs: "Umgeschriebene Verweise",
     noRefs: "Keine Automation, kein Skript, keine Szene und kein Dashboard verweist auf das alte Gerät.",
     reviews: "Bitte danach prüfen",
@@ -175,6 +188,10 @@ const STRINGS = {
     note_device_note_restore_failed:
       "Die Gerätenotiz konnte nicht automatisch zurückgezogen werden; bitte von Hand wieder dem alten Gerät zuordnen.",
     note_yaml_tags: (file) => `${file} nutzt YAML-Tags, bitte die Geräte-Verweise dort von Hand zurückdrehen.`,
+    note_area_gone: (area) => `Den Bereich ${area} gibt es nicht mehr, er wurde nicht wiederhergestellt.`,
+    note_label_gone: (label) => `Das Label ${label} gibt es nicht mehr, es wurde nicht wiederhergestellt.`,
+    note_area_needs_name: (entity) =>
+      `${entity} hat den eigenen Bereich nicht zurückbekommen: Ohne eigenen Namen erlaubt Home Assistant ihn nur am Gerät.`,
     done: "Fertig. Das neue Gerät nutzt jetzt die alten Entity-IDs.",
     removeHint: "Wenn alles läuft, entferne das alte Gerät aus seiner Integration.",
     again: "Weiteres Gerät tauschen",
@@ -182,6 +199,7 @@ const STRINGS = {
     noHistory: "Noch keine Gerätetausche.",
     dEntities: "Entitäten",
     dChanges: "Umgeschriebene Verweise",
+    dAreas: "Bereiche",
     dReviews: "Zur Prüfung markiert",
     dReports: "Zum Anpassen von Hand gemeldet",
     dCorrections: "Zähler-Korrekturen",
@@ -333,8 +351,14 @@ class NineLivesPanel extends HTMLElement {
   }
 
   _note(note) {
-    if (note.startsWith("yaml_tags:")) return this._t.note_yaml_tags(note.slice("yaml_tags:".length));
-    return this._t[`note_${note}`] || note;
+    // "code" or "code:detail"; codes with a detail have a function as text.
+    const [code] = note.split(":", 1);
+    const text = this._t[`note_${code}`];
+    return (typeof text === "function" ? text(note.slice(code.length + 1)) : text) || note;
+  }
+
+  _areaChange(change) {
+    return change.moves ? this._t.areaMoves(change) : this._t.areaDropped(change);
   }
 
   _chosenPairs() {
@@ -690,7 +714,9 @@ class NineLivesPanel extends HTMLElement {
       }
       <h3>${esc(t.renames)}</h3><ul>${renames}</ul>
       <h3>${esc(t.deviceChanges)}</h3>
-      <ul><li>${esc(t.deviceArea)}</li><li>${esc(plan.from_deleted ? t.deviceFromDeleted : t.deviceDisable)}</li></ul>
+      <ul><li>${esc(t.deviceArea)}</li>${(plan.areas || [])
+        .map((a) => `<li>${esc(this._areaChange(a))}</li>`)
+        .join("")}<li>${esc(plan.from_deleted ? t.deviceFromDeleted : t.deviceDisable)}</li></ul>
       ${
         (plan.attached || []).length
           ? `<h3>${esc(t.attached)}</h3>` +
@@ -755,6 +781,7 @@ class NineLivesPanel extends HTMLElement {
     return `<div class="details">
       ${section(t.dEntities, pairs)}
       ${b.changes.length ? section(t.dChanges, b.changes.map((c) => `<li>${esc(c)}</li>`)) : `<p class="muted">${esc(t.nothingElse)}</p>`}
+      ${section(t.dAreas, (b.areas || []).map((a) => `<li>${esc(this._areaChange(a))}</li>`))}
       ${section(t.dReviews, b.reviews.map((r) => `<li>${esc(r.path)}: ${esc(r.reason)}</li>`))}
       ${section(t.dReports, b.reports.map((r) => `<li>${esc(r.where)}: ${esc(this._reason(r.reason))}</li>`))}
       ${section(t.dCorrections, corrections)}
