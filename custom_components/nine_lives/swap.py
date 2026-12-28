@@ -12,6 +12,7 @@ which is what undo relies on.
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import os
 import uuid
@@ -27,8 +28,10 @@ from homeassistant.config import (
 )
 from homeassistant.core import HomeAssistant, callback, valid_entity_id
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import label_registry as lr
 from homeassistant.helpers.event import (
     async_call_later,
     async_track_point_in_utc_time,
@@ -79,6 +82,20 @@ class FilePlan:
 
 
 @dataclass
+class AreaChange:
+    """The area of an old entity that its successor cannot have itself.
+
+    moves tells whether the new device takes the area over. Otherwise the device is
+    already in another one (device_area), which it keeps.
+    """
+
+    entity_id: str
+    area: str
+    device_area: str
+    moves: bool
+
+
+@dataclass
 class Plan:
     """Everything a swap will change, shown as preview before it is applied."""
 
@@ -97,6 +114,8 @@ class Plan:
     settings: list[scan.SettingsPlan] = field(default_factory=list)
     # Other integrations on the old device: Battery Notes moves along, others stay.
     attached: list[dict[str, Any]] = field(default_factory=list)
+    # Areas of old entities that go to the new device or are left out.
+    areas: list[AreaChange] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -136,7 +155,67 @@ class Plan:
             "reports": [asdict(r) for r in self.reports],
             "from_deleted": self.from_deleted,
             "attached": self.attached,
+            "areas": [asdict(a) for a in self.areas],
         }
+
+
+def _needs_device_area(entry: er.RegistryEntry, name: str | None) -> bool:
+    """Whether Home Assistant refuses this entity an area of its own.
+
+    An entity without a name of its own stands for its device and is where the device
+    is. name is the one the user gives it, None for the name from the integration.
+    """
+    if name is None:
+        name = entry.original_name_unprefixed
+    return not (entry.original_name if name is None else name)
+
+
+def _plan_areas(
+    hass: HomeAssistant,
+    entities: list[tuple[str, str | None, str | None, er.RegistryEntry]],
+    device_area: str | None,
+) -> tuple[list[AreaChange], str | None]:
+    """Where the old entities' own areas go when their successors cannot have them.
+
+    entities lists the final ID, name and area of each old entity with its successor.
+    Also returns the area the new device ends up in: its own one, else the first area
+    it takes over from an entity.
+    """
+    area_reg = ar.async_get(hass)
+
+    def _name(area_id: str) -> str:
+        area = area_reg.async_get_area(area_id)
+        return area.name if area else area_id
+
+    changes = []
+    for entity_id, name, area_id, successor in entities:
+        if (
+            area_id is None
+            or area_id == device_area
+            or area_reg.async_get_area(area_id) is None
+            or not _needs_device_area(successor, name)
+        ):
+            continue
+        moves = device_area is None
+        device_area = device_area or area_id
+        changes.append(AreaChange(entity_id, _name(area_id), _name(device_area), moves))
+    return changes, device_area
+
+
+def _drop_missing(hass: HomeAssistant, saved: dict[str, Any]) -> list[str]:
+    """Drop an area and labels that were deleted meanwhile; return notes about them.
+
+    Home Assistant refuses them since 2026.12.
+    """
+    notes = []
+    area_id = saved["area_id"]
+    if area_id is not None and ar.async_get(hass).async_get_area(area_id) is None:
+        saved["area_id"] = None
+        notes.append(f"area_gone:{area_id}")
+    label_reg = lr.async_get(hass)
+    missing = [i for i in saved["labels"] if label_reg.async_get_label(i) is None]
+    saved["labels"] = [i for i in saved["labels"] if i not in missing]
+    return notes + [f"label_gone:{label_id}" for label_id in missing]
 
 
 def _item_label(kind: str, data: Any, key: Any) -> str:
@@ -228,6 +307,7 @@ async def async_plan(
 
     id_map = {old_device_id: new_device_id}
     entity_domains: dict[str, str] = {}
+    entities = []
     for old, new in pairs:
         new_entry = ent_reg.async_get(new)
         if from_deleted:
@@ -244,6 +324,7 @@ async def async_plan(
             raise SwapError(f"{old} and {new} are of different types")
         id_map[old_entry.id] = new_entry.id
         entity_domains[new_entry.id] = new_entry.domain
+        entities.append((old, old_entry.name, old_entry.area_id, new_entry))
 
     new_device = dev_reg.async_get(new_device_id)
     new_integrations = set()
@@ -269,6 +350,11 @@ async def async_plan(
     reports += await scan.async_yaml_reports(hass, id_map)
     settings, setting_reports = await scan.async_plan_settings(hass, new_ids)
     reports += setting_reports
+    areas, _ = _plan_areas(
+        hass,
+        [(new_ids.get(old, old), *rest) for old, *rest in entities],
+        new_device.area_id if new_device else None,
+    )
     attached = await followers.async_preview(
         hass, old_device_id, dev_reg.async_get(new_device_id), set(olds)
     )
@@ -284,6 +370,7 @@ async def async_plan(
         from_deleted,
         settings,
         attached,
+        areas,
     )
 
 
@@ -355,6 +442,8 @@ def _entity_snapshot(entry: er.RegistryEntry) -> dict[str, Any]:
         "unique_id": entry.unique_id,
         "config_entry_id": entry.config_entry_id,
         "name": entry.name,
+        "original_name": entry.original_name,
+        "has_entity_name": entry.has_entity_name,
         "icon": entry.icon,
         "area_id": entry.area_id,
         "labels": sorted(entry.labels),
@@ -367,11 +456,23 @@ def _entity_snapshot(entry: er.RegistryEntry) -> dict[str, Any]:
 
 def _restore_customizations(
     ent_reg: er.EntityRegistry, entity_id: str, snap: dict[str, Any]
-) -> None:
+) -> list[str]:
+    """Give an entity its saved settings back; return notes for the user."""
+    notes = []
+    area_id = snap["area_id"]
+    entry = ent_reg.async_get(entity_id)
+    if (
+        area_id is not None
+        and entry is not None
+        and entry.area_id != area_id
+        and _needs_device_area(entry, snap["name"])
+    ):
+        area_id = None
+        notes.append(f"area_needs_name:{entity_id}")
     kwargs: dict[str, Any] = {
         "name": snap["name"],
         "icon": snap["icon"],
-        "area_id": snap["area_id"],
+        "area_id": area_id,
         "labels": set(snap["labels"]),
         "aliases": [er.COMPUTED_NAME if a is None else a for a in snap["aliases"]],
     }
@@ -391,6 +492,7 @@ def _restore_customizations(
         ent_reg.async_update_entity_options(entity_id, domain, None)
     for domain, options in snap["options"].items():
         ent_reg.async_update_entity_options(entity_id, domain, options)
+    return notes
 
 
 def _copy_customizations(
@@ -509,6 +611,7 @@ def _history_entry(backup: dict[str, Any], plan: Plan | None = None) -> dict[str
         "changes": [],
         "reviews": [],
         "reports": [],
+        "areas": [],
         "corrections": [],
         "undone": None,
         "notes": [],
@@ -523,6 +626,7 @@ def _history_entry(backup: dict[str, Any], plan: Plan | None = None) -> dict[str
             for f in details["files"]
             if f["blocked"]
         ]
+        entry["areas"] = details["areas"]
     return entry
 
 
@@ -675,11 +779,25 @@ class SwapManager:
                 old_snapshots[old] = _entity_snapshot(entry)
 
         new_snapshots = {}
-        for _, new in plan.pairs:
+        entities = []
+        for old, new in plan.pairs:
             entry = ent_reg.async_get(new)
             if entry is None:
                 raise SwapError(f"{new} no longer exists")
             new_snapshots[new] = _entity_snapshot(entry)
+            name, area_id = old_snapshots[old]["name"], old_snapshots[old]["area_id"]
+            entities.append((plan.new_ids.get(old, old), name, area_id, entry))
+
+        # Work out areas and labels Home Assistant would refuse before anything
+        # changes: an error in the middle would leave the swap half done.
+        plan.areas, device_area = _plan_areas(hass, entities, new_device.area_id)
+        customizations = copy.deepcopy(old_snapshots)
+        for (_, name, _, entry), (old, _) in zip(entities, plan.pairs, strict=True):
+            _drop_missing(hass, customizations[old])
+            if _needs_device_area(entry, name):
+                customizations[old]["area_id"] = None
+        old_place = {"area_id": old_area, "labels": sorted(old_labels)}
+        _drop_missing(hass, old_place)
 
         backup_id = uuid.uuid4().hex
         backup_data = {
@@ -751,7 +869,7 @@ class SwapManager:
         # Entities: customizations over, old entry out, new entity takes the old ID.
         self._hide_recorder_messages({(n, o) for o, n in plan.pairs})
         for old_id, new_id in plan.pairs:
-            _copy_customizations(ent_reg, old_snapshots[old_id], new_id)
+            _copy_customizations(ent_reg, customizations[old_id], new_id)
             if not plan.from_deleted:
                 ent_reg.async_remove(old_id)
             _free_entity_id(hass, old_id)
@@ -777,8 +895,8 @@ class SwapManager:
         # Devices: area and labels to the new one, the old one is switched off.
         dev_reg.async_update_device(
             new_device.id,
-            area_id=new_device.area_id or old_area,
-            labels=set(new_device.labels) | old_labels,
+            area_id=device_area or old_place["area_id"],
+            labels=set(new_device.labels) | set(old_place["labels"]),
         )
         if old_device is not None and old_device.disabled_by is None:
             dev_reg.async_update_device(
@@ -837,6 +955,11 @@ class SwapManager:
             raise SwapError("Backup not found")
         if self.old_device_removed(backup_id):
             raise SwapError("The old device was removed, the swap cannot be undone")
+        # Areas and labels deleted since the swap cannot come back.
+        backup = copy.deepcopy(backup)
+        saved = [snap for p in backup["pairs"] for snap in (p["old"], p["new"])]
+        for item in (*saved, backup["new_device"]):
+            notes += [n for n in _drop_missing(hass, item) if n not in notes]
         ent_reg = er.async_get(hass)
         dev_reg = dr.async_get(hass)
 
@@ -900,6 +1023,10 @@ class SwapManager:
                 and hass.config_entries.async_get_entry(new["config_entry_id"])
             )
             if current != new["entity_id"] and has_new_cfg:
+                # Backups from before 1.4.2 lack the names the integration gave.
+                live = ent_reg.async_get(current)
+                new.setdefault("original_name", live.original_name)
+                new.setdefault("has_entity_name", live.has_entity_name)
                 ent_reg.async_remove(current)
                 _free_entity_id(hass, current)
                 removed_new.append(new)
@@ -917,7 +1044,7 @@ class SwapManager:
             if current != new["entity_id"]:
                 _free_entity_id(hass, current)
                 ent_reg.async_update_entity(current, new_entity_id=new["entity_id"])
-            _restore_customizations(ent_reg, new["entity_id"], new)
+            notes += _restore_customizations(ent_reg, new["entity_id"], new)
 
         # Old entities reclaim their original IDs before the new ones are restored.
         for pair in backup["pairs"]:
@@ -939,6 +1066,8 @@ class SwapManager:
                     suggested_object_id=object_id,
                     config_entry=old_cfg,
                     device_id=old_device["id"],
+                    original_name=old.get("original_name"),
+                    has_entity_name=old.get("has_entity_name", False),
                 )
                 final_old_id = restored.entity_id
                 if restored.entity_id != old["entity_id"] and not ent_reg.async_get(
@@ -949,14 +1078,14 @@ class SwapManager:
                         restored.entity_id, new_entity_id=old["entity_id"]
                     )
                     final_old_id = old["entity_id"]
-                _restore_customizations(ent_reg, final_old_id, old)
+                notes += _restore_customizations(ent_reg, final_old_id, old)
                 if old["config_entry_id"]:
                     reload_entries.add(old["config_entry_id"])
                 continue
             if current != old["entity_id"]:
                 _free_entity_id(hass, current)
                 ent_reg.async_update_entity(current, new_entity_id=old["entity_id"])
-            _restore_customizations(ent_reg, old["entity_id"], old)
+            notes += _restore_customizations(ent_reg, old["entity_id"], old)
 
         # Restore removed new entities; because old_id is taken, they never touch it.
         new_device = backup["new_device"]
@@ -977,6 +1106,8 @@ class SwapManager:
                 suggested_object_id=object_id,
                 config_entry=new_cfg,
                 device_id=new_device_id,
+                original_name=new.get("original_name"),
+                has_entity_name=new.get("has_entity_name", False),
             )
             final_entity_id = restored.entity_id
             if restored.entity_id != new["entity_id"] and not ent_reg.async_get(
@@ -987,7 +1118,7 @@ class SwapManager:
                     restored.entity_id, new_entity_id=new["entity_id"]
                 )
                 final_entity_id = new["entity_id"]
-            _restore_customizations(ent_reg, final_entity_id, new)
+            notes += _restore_customizations(ent_reg, final_entity_id, new)
 
         # Reload affected integrations so live entities re-attach to the restored IDs.
         for entry_id in reload_entries:

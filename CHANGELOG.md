@@ -4,7 +4,16 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 1.4.2
+
+### Fixed
+- A swap no longer stops halfway when an old entity has an area of its own and the new entity
+  has no name of its own. Home Assistant does not allow an area on such an entity, so it goes
+  to the new device instead, unless that is already in another area. The preview and the list
+  of completed swaps show it.
+- Undo no longer fails when an area or label was deleted since the swap. It is left out, and a
+  note names it.
+- Undo gives a new entity back the area it had of its own before the swap.
 
 ### Changed
 - Set the category "Helpers" in the integration manifest, so the integration can be browsed by
