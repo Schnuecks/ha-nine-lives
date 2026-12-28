@@ -7,26 +7,19 @@ If a Home Assistant update changes it, they fail before users lose history.
 from datetime import timedelta
 from unittest.mock import AsyncMock, patch
 
-import pytest
 from homeassistant.components.recorder import Recorder, get_instance, history
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant_custom_component.common import MockConfigEntry
-from pytest_homeassistant_custom_component.components.recorder.common import (
+from pytest_homeassistant.common import MockConfigEntry
+from pytest_homeassistant.components.recorder.common import (
     async_wait_recording_done,
 )
 
 from custom_components.nine_lives.swap import SwapManager, async_plan
 
 OLD = "sensor.bathroom_temperature"
-
-
-@pytest.fixture(autouse=True)
-def auto_enable_custom_integrations():
-    """The recorder must start before hass, so skip the custom integration fixture."""
-    return
 
 
 async def _history(hass: HomeAssistant, entity_id: str) -> list[str]:

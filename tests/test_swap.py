@@ -10,10 +10,12 @@ from homeassistant.components import persistent_notification
 from homeassistant.components.lovelace.const import LOVELACE_DATA
 from homeassistant.config_entries import ConfigSubentryData
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import label_registry as lr
 from homeassistant.setup import async_setup_component
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.nine_lives import deleted
 from custom_components.nine_lives.swap import (
@@ -50,6 +52,8 @@ def setup(hass: HomeAssistant, tmp_path: Path):
     new_dev = dev_reg.async_get_or_create(
         config_entry_id=matter.entry_id, identifiers={("matter", "ikea")}, name="IKEA"
     )
+    ar.async_get(hass).async_create("bathroom")
+    lr.async_get(hass).async_create("climate")
     dev_reg.async_update_device(old_dev.id, area_id="bathroom", labels={"climate"})
 
     def entity(cfg, dev, unique_id, object_id):
