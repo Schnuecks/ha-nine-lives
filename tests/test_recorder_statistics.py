@@ -15,8 +15,8 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant_custom_component.common import MockConfigEntry
-from pytest_homeassistant_custom_component.components.recorder.common import (
+from pytest_homeassistant.common import MockConfigEntry
+from pytest_homeassistant.components.recorder.common import (
     async_wait_recording_done,
     do_adhoc_statistics,
     statistics_during_period,
@@ -31,12 +31,6 @@ ATTRS = {
     "state_class": "total_increasing",
     "unit_of_measurement": "kWh",
 }
-
-
-@pytest.fixture(autouse=True)
-def auto_enable_custom_integrations():
-    """The recorder must start before hass, so skip the custom integration fixture."""
-    return
 
 
 async def _compile(hass: HomeAssistant, start: datetime) -> None:
